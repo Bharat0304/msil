@@ -247,6 +247,86 @@ def test_no_regression_row_counts():
         check(len(rows) >= expect_min[h], f"{name}: {len(rows)} rows (>= {expect_min[h]})")
 
 
+def test_vendor_code_spatial():
+    print("[vendor code — column-aware spatial OCR]")
+    cache_path = os.path.join(CACHE, "8c1f89b71b2a31a14e4dade06ab40429_raw200.json")
+    if os.path.exists(cache_path):
+        cache = json.load(open(cache_path, encoding="utf-8"))
+        pg = cache[0]
+        got = rec._extract_vendor_code_spatial(pg["texts"], pg["w"], pg["h"])
+        check(got not in ("TYPEOF", "TYPE", "STANDARD", "ISSUE", "ISSUE-"),
+              f"cached MIS header must not grab adjacent column ({got!r})")
+        check(got is None or got == "L018",
+              f"cached MIS header vendor code ({got!r}) — None ok if OCR missed chars")
+
+    # Synthetic spaced-out boxes under a VENDOR/CODE column
+    texts = [
+        [910, 231, 26, "VENDOR"],
+        [910, 252, 20, "CODE"],
+        [1046, 229, 20, "TYPEOF"],
+        [1047, 250, 24, "STANDARD"],
+        [880, 278, 14, "L"],
+        [905, 278, 14, "0"],
+        [930, 278, 14, "1"],
+        [955, 278, 14, "8"],
+    ]
+    got = rec._extract_vendor_code_spatial(texts, 1654, 2338)
+    check(got == "L018", f"spaced L 0 1 8 -> L018 (got {got!r})")
+
+    check(rec._parse_msil_vendor_code("L 0 1 8") == "L018", "parse spaced code")
+    check(rec._parse_msil_vendor_code("TYPE OF STANDARD") is None, "ignore header words")
+
+    pdf_path = os.path.join(os.path.dirname(HERE), "..", "Downloads", "17856M83B00.pdf")
+    pdf_path = os.path.normpath(pdf_path)
+    alt = "/Users/user/Downloads/17856M83B00.pdf"
+    for p in (pdf_path, alt):
+        if os.path.exists(p):
+            got = rec.extract_metadata_from_pdf(open(p, "rb").read())
+            check(got.get("vendor_code") == "L018",
+                  f"live PDF vendor code (got {got.get('vendor_code')!r})")
+            check(got.get("model_no") == "VERSA",
+                  f"live PDF model (got {got.get('model_no')!r})")
+            check(got.get("part_number") == "AS PER ANNEXURE (PAGE 4)",
+                  f"live PDF part number (got {got.get('part_number')!r})")
+            break
+
+    texts = [
+        [287, 361, 30, "MODEL"],
+        [425, 360, 22, "VERSA"],
+        [615, 382, 22, "PART NAME:"],
+        [1152, 375, 28, "PART NUMBER:"],
+        [1432, 382, 24, "(PAGE 4)"],
+    ]
+    check(rec._extract_model_spatial(texts, 1819, 2572) == "VERSA",
+          "spatial MODEL -> VERSA")
+    check(rec._extract_part_number_spatial(texts, 1819, 2572) == "AS PER ANNEXURE (PAGE 4)",
+          "spatial PART NUMBER -> annexure ref")
+
+
+def test_operation_renumber():
+    print("[operation numbers — auto-renumber]")
+    import pandas as pd
+    base = {c: None for c in rec.SCHEMA}
+    rows = []
+    for item, par, op in [
+        ("CUTS", "SHOULD NOT EXIST", None),
+        ("LEAK TEST", "SHOULD BE PROVIDED", "c)"),
+        ("", "", 99),
+        ("BURST", "8 MIN", None),
+    ]:
+        r = dict(base)
+        r.update({"Inspection Item": item, "Parameter": par, "Operation number": op})
+        rows.append(r)
+    df = pd.DataFrame(rows)
+    check(not rec.operation_numbers_ok(df), "broken ops detected")
+    out = rec.renumber_operations(df)
+    check(out.iloc[0]["Operation number"] == 1, "row 1 -> 1")
+    check(out.iloc[1]["Operation number"] == 2, "row 2 -> 2")
+    check(out.iloc[2]["Operation number"] == 99, "blank row left alone")
+    check(out.iloc[3]["Operation number"] == 3, "row 4 -> 3")
+    check(rec.operation_numbers_ok(out), "renumbered ops are sequential")
+
+
 if __name__ == "__main__":
     test_limits()
     test_residual_tokens()
@@ -255,6 +335,8 @@ if __name__ == "__main__":
     test_dimensions_never_dropped()
     test_per_mic_coverage()
     test_no_regression_row_counts()
+    test_vendor_code_spatial()
+    test_operation_renumber()
     print()
     if _fails:
         print(f"FAILED ({len(_fails)}):")

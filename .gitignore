@@ -2,6 +2,7 @@
 *.pdf
 *.xlsx
 *.xls
+*.xlsm
 .ocr_cache/
 data/
 documents/
@@ -14,12 +15,26 @@ models/
 *.safetensors
 *.onnx
 
-# ── python / tooling ──
+# ── python / virtualenvs ──
 __pycache__/
-*.pyc
-.venv/
-venv/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv*/
+venv*/
+venv_*/
 env/
+.Python
+*.egg-info/
+dist/
+build/
+
+# ── tooling / OS ──
 .streamlit/secrets.toml
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/
+*.log

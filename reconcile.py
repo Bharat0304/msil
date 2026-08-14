@@ -45,6 +45,105 @@ SCHEMA = [
 NUMERIC_COLS = {"Operation number", "Lower Limit", "Target Value", "Upper Limit", "Decimal Places"}
 
 # ════════════════════════════════════════════════════════════════════════════
+# 1. METADATA EXTRACTION (Vendor / Part / Model from PDF header)
+# ════════════════════════════════════════════════════════════════════════════
+
+_MSIL_VENDOR_RE = re.compile(r"([A-Z])\s*(\d)\s*(\d)\s*(\d)(?:\s*(\d))?")
+_MSIL_VENDOR_COMPACT_RE = re.compile(r"([A-Z])(\d{3,4})\b")
+_MSIL_PARTNO_RE = re.compile(r"\b(\d{5}M\d{2}[A-Z0-9]{3,})\b", re.IGNORECASE)
+_META_EMPTY = {"vendor_code": None, "part_number": None, "model_no": None}
+_VENDOR_HEADER_LABELS = frozenset({"vendor", "vendorcode"})
+_VENDOR_HEADER_SKIP = ("name", "mark", "batch", "partno", "standard")
+_HEADER_EDGE_KEYS = frozenset({
+    "partname", "partnumber", "vendor", "vendorcode", "vendorsname", "vendorsname",
+    "batch", "code", "typeof", "standard", "issue", "date", "page", "mis", "model",
+    "issueno", "applicable", "inspection", "sampling", "remarks",
+})
+_MODEL_VALUE_SKIP = frozenset({"model", "no", "modelno"})
+_PARTNO_VALUE_SKIP = frozenset({"part", "number", "partnumber", "name", "partname"})
+_ANNEXURE_PARTNO_RE = re.compile(
+    r"AS\s*PER\s*ANNEXURE\s*(?:\(\s*PAGE\s*(\d+)\s*\)|PAGE\s*(\d+))?", re.IGNORECASE)
+_VENDOR_OCR_DIGIT = str.maketrans({"O": "0", "Q": "0", "I": "1", "|": "1", "S": "5", "B": "8", "Z": "2"})
+
+
+def _extract_metadata_from_text(texts: list) -> dict:
+    """pdfplumber path — digital PDFs only."""
+    meta = dict(_META_EMPTY)
+    full_text = " \n ".join(texts)
+    vend = re.search(r"vendor[\s\n]*(?:code)?", full_text, re.IGNORECASE)
+    if vend:
+        meta["vendor_code"] = _parse_msil_vendor_code(full_text[vend.end():][:200])
+    model = re.search(r"model[\s\n]*(?:no\.?)?", full_text, re.IGNORECASE)
+    if model:
+        meta["model_no"] = _parse_model_no(full_text[model.end():][:120])
+    part = re.search(r"part[\s\n]*(?:number|no\.?)", full_text, re.IGNORECASE)
+    if part:
+        meta["part_number"] = _parse_part_number(full_text[part.end():][:200])
+    return meta
+
+
+def extract_metadata_from_pdf(pdf_bytes: bytes) -> dict:
+    meta = dict(_META_EMPTY)
+
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            if pdf.pages:
+                meta.update(_extract_metadata_from_text(
+                    (pdf.pages[0].extract_text() or "").splitlines()))
+    except Exception:
+        pass
+
+    meta_dpi = 220
+    try:
+        pages = _ocr_raw_pages(pdf_bytes, dpi=meta_dpi)
+        if not pages or not pages[0]["texts"]:
+            return meta
+        pg = pages[0]
+        texts, w, h = pg["texts"], pg["w"], pg["h"]
+
+        if not meta["vendor_code"]:
+            meta["vendor_code"] = _extract_vendor_code_spatial(texts, w, h)
+            if not meta["vendor_code"]:
+                header = _find_vendor_header_box(texts, h)
+                if header:
+                    vx, vy = header[0], header[1]
+                    code_box = _find_code_label_box(texts, vx, vy)
+                    x0, x1, y0, y1 = _vendor_value_column_bounds(
+                        vx, vy, code_box, texts, w, h)
+                    meta["vendor_code"] = _ocr_vendor_code_crop(
+                        pdf_bytes, x0, y0, x1, y1, meta_dpi)
+
+        if not meta["model_no"]:
+            meta["model_no"] = _extract_model_spatial(texts, w, h)
+            if not meta["model_no"]:
+                label = _find_label_box(texts, ("model",), h)
+                if label:
+                    x0, x1, y0, y1 = _field_value_bounds(
+                        label, texts, w, h, mode="right")
+                    meta["model_no"] = _parse_model_no(_ocr_region_text(
+                        pdf_bytes, x0, y0, x1, y1, meta_dpi))
+
+        if not meta["part_number"]:
+            meta["part_number"] = _extract_part_number_spatial(texts, w, h)
+            if not meta["part_number"]:
+                label = _find_label_box(texts, ("partnumber",), h)
+                if label:
+                    x0, x1, y0, y1 = _field_value_bounds(
+                        label, texts, w, h, mode="below")
+                    meta["part_number"] = _parse_part_number(_ocr_region_text(
+                        pdf_bytes, x0, y0, x1, y1, meta_dpi))
+                    if not meta["part_number"]:
+                        lx, ly = label[0], label[1]
+                        meta["part_number"] = _parse_part_number(_ocr_region_text(
+                            pdf_bytes, lx - 60, min(w * 0.92, lx + w * 0.22),
+                            ly + label[2] * 0.1, ly + 55, meta_dpi))
+    except Exception:
+        pass
+
+    return meta
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # 1. SPEC-PARSING ENGINE  (validated against the T377 sample)
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -165,8 +264,346 @@ def safe_float(v):
     return f if (f == f and f not in (float("inf"), float("-inf"))) else None
 
 
+def _row_has_inspection_content(row) -> bool:
+    item = str(row["Inspection Item"]).strip().lower()
+    par = str(row["Parameter"]).strip().lower()
+    return item not in ("", "nan", "none") or par not in ("", "nan", "none")
+
+
+def operation_numbers_ok(df: pd.DataFrame) -> bool:
+    """True when every non-empty row has sequential Operation numbers 1,2,3,…"""
+    expect = 1
+    for i in range(len(df)):
+        if not _row_has_inspection_content(df.iloc[i]):
+            continue
+        op = safe_float(df.iloc[i]["Operation number"])
+        if op is None or int(op) != expect:
+            return False
+        expect += 1
+    return True
+
+
+def renumber_operations(df: pd.DataFrame) -> pd.DataFrame:
+    """Assign sequential Operation numbers (1,2,3…) to every non-empty row."""
+    out = df.copy()
+    counter = 1
+    for i in range(len(out)):
+        if _row_has_inspection_content(out.iloc[i]):
+            out.at[out.index[i], "Operation number"] = counter
+            counter += 1
+    return out
+
+
 def _norm(x) -> str:
     return re.sub(r"[^a-z0-9]", "", str(x).lower())
+
+
+def _is_vendor_header_label(text: str) -> bool:
+    n = _norm(text)
+    if n in _VENDOR_HEADER_LABELS:
+        return True
+    if "vendor" not in n:
+        return False
+    return not any(s in n for s in _VENDOR_HEADER_SKIP)
+
+
+def _find_vendor_header_box(texts, page_h: float):
+    """Top-of-form VENDOR label — not body mentions like VENDOR'S NAME / VENDOR MARK."""
+    hits = [(x, y, h, t) for x, y, h, t in texts
+            if _is_vendor_header_label(t) and y < page_h * 0.22]
+    if not hits:
+        return None
+    exact = [b for b in hits if _norm(b[3]) == "vendor"]
+    pool = exact or hits
+    return min(pool, key=lambda b: (b[1], b[0]))
+
+
+def _find_code_label_box(texts, vendor_x: float, vendor_y: float):
+    for x, y, h, t in texts:
+        if _norm(t) == "code" and abs(x - vendor_x) < 50 and 5 < y - vendor_y < 55:
+            return (x, y, h, t)
+    return None
+
+
+def _vendor_value_column_bounds(vendor_x, vendor_y, code_box, texts, page_w, page_h):
+    """x/y band for the value cell directly under the VENDOR / CODE header column."""
+    right_headers = []
+    for x, y, h, t in texts:
+        if x <= vendor_x + 15 or y > vendor_y + 70:
+            continue
+        n = _norm(t)
+        if n.startswith(("typeof", "standard", "issue", "date", "page", "issueno")):
+            right_headers.append(x)
+    if right_headers:
+        x_right = (vendor_x + min(right_headers)) / 2
+    else:
+        x_right = vendor_x + page_w * 0.06
+    half_w = x_right - vendor_x
+    x_left = vendor_x - half_w * 0.85
+    x_right = x_right
+
+    if code_box:
+        y_top = code_box[1] + code_box[2] * 0.45
+    else:
+        y_top = vendor_y + 30
+    y_bottom = min(vendor_y + 100, page_h * 0.16)
+    return x_left, x_right, y_top, y_bottom
+
+
+def _parse_msil_vendor_code(text: str) -> str | None:
+    if not text:
+        return None
+    up = str(text).upper()
+    m = _MSIL_VENDOR_RE.search(up)
+    if m:
+        code = m.group(1) + m.group(2) + m.group(3) + m.group(4)
+        if m.group(5):
+            code += m.group(5)
+        return code
+    compact = re.sub(r"\s+", "", up).translate(_VENDOR_OCR_DIGIT)
+    m = _MSIL_VENDOR_COMPACT_RE.search(compact)
+    return m.group(1) + m.group(2) if m else None
+
+
+def _vendor_code_from_boxes(boxes) -> str | None:
+    """Build L018 from column-local OCR tokens (handles spaced single-char boxes)."""
+    if not boxes:
+        return None
+    boxes = sorted(boxes, key=lambda b: (b[1], b[0]))
+    code = _parse_msil_vendor_code(" ".join(str(b[3]) for b in boxes))
+    if code:
+        return code
+
+    lines: list[list] = []
+    for b in boxes:
+        for line in lines:
+            if abs(line[0][1] - b[1]) < max(12, b[2] * 0.6):
+                line.append(b)
+                break
+        else:
+            lines.append([b])
+
+    for line in lines:
+        line.sort(key=lambda b: b[0])
+        chars = []
+        for _x, _y, _h, t in line:
+            raw = re.sub(r"[^A-Z0-9]", "", str(t).upper())
+            if not raw:
+                continue
+            if len(raw) == 1:
+                if raw.isdigit() or raw in "O0Q":
+                    c = raw.translate(_VENDOR_OCR_DIGIT)
+                else:
+                    c = raw
+                if c.isalpha() or c.isdigit():
+                    chars.append(c)
+            elif re.match(r"^[A-Z]\d{3,4}$", raw):
+                return raw
+            else:
+                parsed = _parse_msil_vendor_code(raw)
+                if parsed:
+                    return parsed
+        if len(chars) >= 4 and chars[0].isalpha() and all(c.isdigit() for c in chars[1:4]):
+            code = chars[0] + "".join(chars[1:4])
+            if len(chars) >= 5 and chars[4].isdigit():
+                code += chars[4]
+            return code
+    return None
+
+
+def _extract_vendor_code_spatial(texts, page_w: float, page_h: float) -> str | None:
+    header = _find_vendor_header_box(texts, page_h)
+    if not header:
+        return None
+    vx, vy = header[0], header[1]
+    code_box = _find_code_label_box(texts, vx, vy)
+    x0, x1, y0, y1 = _vendor_value_column_bounds(vx, vy, code_box, texts, page_w, page_h)
+    skip = _VENDOR_HEADER_LABELS | {"code"}
+    value_boxes = [
+        b for b in texts
+        if x0 <= b[0] <= x1 and y0 <= b[1] <= y1 and _norm(b[3]) not in skip
+    ]
+    return _vendor_code_from_boxes(value_boxes)
+
+
+def _find_label_box(texts, keys: tuple[str, ...], page_h: float, y_frac: float = 0.25):
+    hits = []
+    for x, y, h, t in texts:
+        if y > page_h * y_frac:
+            continue
+        n = _norm(t)
+        for k in keys:
+            if n == k or (k in n and len(n) <= len(k) + 6):
+                hits.append((len(k), y, x, (x, y, h, t)))
+    if not hits:
+        return None
+    hits.sort(key=lambda z: (-z[0], z[1], z[2]))
+    return hits[0][3]
+
+
+def _is_header_edge_label(text: str) -> bool:
+    n = _norm(text)
+    return n in _HEADER_EDGE_KEYS or any(n.startswith(k) for k in _HEADER_EDGE_KEYS)
+
+
+def _neighbor_header_x(label_x, label_y, texts, page_w, side="right", y_tol=25):
+    """Midpoint to the nearest header label on `side` — defines a column edge."""
+    xs = []
+    for x, y, h, t in texts:
+        if y > label_y + 80 or not _is_header_edge_label(t):
+            continue
+        if side == "right" and x <= label_x + 20:
+            continue
+        if side == "left" and x >= label_x - 20:
+            continue
+        if abs(y - label_y) > y_tol:
+            continue
+        xs.append(x)
+    if not xs:
+        return label_x + page_w * (0.08 if side == "right" else -0.08)
+    return (label_x + (min(xs) if side == "right" else max(xs))) / 2
+
+
+def _field_value_bounds(label, texts, page_w, page_h, mode="below"):
+    lx, ly, lh, _lt = label
+    if mode == "right":
+        x_left = lx + lh * 0.4
+        x_right = _neighbor_header_x(lx, ly, texts, page_w, side="right")
+        y_top = ly - lh * 0.8
+        y_bottom = ly + lh * 1.1
+    else:
+        x_left = _neighbor_header_x(lx, ly, texts, page_w, side="left", y_tol=30)
+        x_right = _neighbor_header_x(lx, ly, texts, page_w, side="right", y_tol=30)
+        x_right = max(x_right, min(page_w * 0.92, lx + page_w * 0.20))
+        y_top = ly + lh * 0.1
+        y_bottom = min(ly + 55, page_h * 0.19)
+    return x_left, x_right, y_top, y_bottom
+
+
+def _join_meta_boxes(boxes, skip=None) -> str:
+    parts = []
+    for _x, _y, _h, t in sorted(boxes, key=lambda b: (b[1], b[0])):
+        raw = str(t).strip()
+        if not raw:
+            continue
+        n = _norm(raw)
+        if skip and (n in skip or any(n.startswith(s) for s in skip)):
+            continue
+        parts.append(raw)
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+
+def _parse_model_no(text: str) -> str | None:
+    if not text:
+        return None
+    up = re.sub(r"\s+", " ", str(text)).strip().upper()
+    if not up or _norm(up) in _MODEL_VALUE_SKIP:
+        return None
+    up = re.sub(r"[^A-Z0-9 \-/\.]", " ", up)
+    up = re.sub(r"\s+", " ", up).strip()
+    if len(up) >= 2 and not up.startswith("AS PER"):
+        return up.split()[0] if up.split() else None
+    return None
+
+
+def _parse_part_number(text: str) -> str | None:
+    if not text:
+        return None
+    raw = re.sub(r"\s+", " ", str(text)).strip()
+    annex = _ANNEXURE_PARTNO_RE.search(raw)
+    if annex:
+        pg = annex.group(1) or annex.group(2)
+        return f"AS PER ANNEXURE (PAGE {pg})" if pg else "AS PER ANNEXURE"
+    compact = re.sub(r"\s+", "", raw.upper())
+    m = _MSIL_PARTNO_RE.search(compact)
+    if m:
+        return m.group(1).upper()
+    cleaned = raw
+    for junk in ("PART NUMBER:", "PART NUMBER", "PART NO:", "PART NO"):
+        cleaned = re.sub(re.escape(junk), "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    n = _norm(cleaned)
+    if not cleaned or n in _PARTNO_VALUE_SKIP:
+        return None
+    page_only = re.match(r"^\(?PAGE\s*(\d+)\)?$", cleaned, re.IGNORECASE)
+    if page_only:
+        return f"AS PER ANNEXURE (PAGE {page_only.group(1)})"
+    if cleaned.upper().startswith("AS PER") or len(cleaned) >= 3:
+        return cleaned
+    return None
+
+
+def _boxes_in_region(texts, x0, x1, y0, y1, skip=None):
+    out = []
+    for x, y, h, t in texts:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            n = _norm(t)
+            if skip and n in skip:
+                continue
+            out.append((x, y, h, t))
+    return out
+
+
+def _extract_model_spatial(texts, page_w, page_h) -> str | None:
+    label = _find_label_box(texts, ("model",), page_h)
+    if not label:
+        return None
+    x0, x1, y0, y1 = _field_value_bounds(label, texts, page_w, page_h, mode="right")
+    boxes = _boxes_in_region(texts, x0, x1, y0, y1, skip=_MODEL_VALUE_SKIP)
+    return _parse_model_no(_join_meta_boxes(boxes, skip=_MODEL_VALUE_SKIP))
+
+
+def _extract_part_number_spatial(texts, page_w, page_h) -> str | None:
+    label = _find_label_box(texts, ("partnumber",), page_h)
+    if not label:
+        return None
+    x0, x1, y0, y1 = _field_value_bounds(label, texts, page_w, page_h, mode="below")
+    boxes = _boxes_in_region(texts, x0, x1, y0, y1, skip=_PARTNO_VALUE_SKIP)
+    val = _parse_part_number(_join_meta_boxes(boxes, skip=_PARTNO_VALUE_SKIP))
+    if val:
+        return val
+    lx, ly, lh, _lt = label
+    right = _boxes_in_region(texts, lx + lh * 0.4, x1, ly - lh, ly + lh * 1.2, skip=_PARTNO_VALUE_SKIP)
+    return _parse_part_number(_join_meta_boxes(right, skip=_PARTNO_VALUE_SKIP))
+
+
+def _ocr_region_text(pdf_bytes: bytes, x0, y0, x1, y1, ref_dpi: int,
+                     ocr_dpi: int = 500, pad_left: float = 20, pad: float = 10) -> str:
+    import fitz
+    import numpy as np
+
+    scale = ocr_dpi / ref_dpi
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    page = doc[0]
+    pix = page.get_pixmap(matrix=fitz.Matrix(ocr_dpi / 72, ocr_dpi / 72), colorspace=fitz.csRGB)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, 3)
+    doc.close()
+
+    pad_s = pad * scale
+    pl = pad_left * scale
+    cx0 = int(max(0, x0 * scale - pl))
+    cy0 = int(max(0, y0 * scale - pad_s))
+    cx1 = int(min(pix.w, x1 * scale + pad_s))
+    cy1 = int(min(pix.h, y1 * scale + pad_s))
+    if cx1 <= cx0 or cy1 <= cy0:
+        return ""
+
+    crop = img[int(cy0):int(cy1), int(cx0):int(cx1)]
+    try:
+        engine = _rapidocr_engine()
+        result, _ = engine(crop)
+    except Exception:
+        return ""
+    return " ".join(str(txt).strip() for _box, txt, _conf in (result or []) if str(txt).strip())
+
+
+def _ocr_vendor_code_crop(pdf_bytes: bytes, x0, y0, x1, y1, ref_dpi: int, ocr_dpi: int = 500) -> str | None:
+    """Re-OCR just the vendor-code cell — spaced chars often vanish at page-wide DPI."""
+    joined = _ocr_region_text(pdf_bytes, x0, y0, x1, y1, ref_dpi, ocr_dpi, pad_left=45)
+    if not joined:
+        return None
+    crop_boxes = [[0, 0, 0, tok] for tok in joined.split()]
+    return _parse_msil_vendor_code(joined) or _vendor_code_from_boxes(crop_boxes)
 
 
 def _nums(x) -> list[str]:
@@ -1475,6 +1912,7 @@ if st.session_state.get("_key") != excel_key and st.session_state.get("_pending"
 if st.session_state.get("_key") != excel_key:
     proc_bytes = subset_pdf(pdf_bytes, st.session_state.get("_pages_spec", ""))
     st.session_state["proc_pdf"] = proc_bytes
+    work_df = df_raw.copy()
     with st.status("Reconciling…", expanded=True) as _status:
         st.write("📄 Reading the PDF (OCR runs on scanned pages — please wait)…")
         pdf_rows, pdf_src = extract_pdf_rows(proc_bytes, fast=st.session_state.get("_fast", False))
@@ -1484,8 +1922,21 @@ if st.session_state.get("_key") != excel_key:
         m = match_dims_by_value(list(df_raw["Parameter"]), pdf_rows, m,
                                 xl_items=list(df_raw["Inspection Item"].astype(str)))  # value-exact dims
         st.write("✅ Alignment complete")
+        if not operation_numbers_ok(work_df):
+            work_df = renumber_operations(work_df)
+            n_ops = sum(_row_has_inspection_content(work_df.iloc[i]) for i in range(len(work_df)))
+            st.write(f"✅ Fixed **Operation numbers** → 1–{n_ops} (was blank or non-sequential)")
+            st.session_state["_flash"] = (
+                f"Auto-fixed Operation numbers to 1–{n_ops}. "
+                f"Use **Renumber Operation №** below if you need to adjust.")
         _status.update(label="Reconciliation ready", state="complete", expanded=False)
-    st.session_state["work"] = df_raw.copy()
+        
+    pdf_meta = extract_metadata_from_pdf(proc_bytes)
+    st.session_state["pdf_vendor"] = pdf_meta.get("vendor_code")
+    st.session_state["pdf_part"] = pdf_meta.get("part_number")
+    st.session_state["pdf_model"] = pdf_meta.get("model_no")
+
+    st.session_state["work"] = work_df
     st.session_state["pdf_src"] = pdf_src
     st.session_state["pdf_item"] = [pdf_rows[j]["item"] if j is not None else "" for j in m]
     st.session_state["pdf_spec"] = [pdf_rows[j]["spec"] if j is not None else "" for j in m]
@@ -1633,6 +2084,14 @@ with tab_review:
 
     lim_mark = ["≠" if s == "mismatch" else "" for s in lim_flags]
     disp = work.copy()
+    
+    pdf_vendor_val = st.session_state.get("pdf_vendor") or ""
+    pdf_part_val = st.session_state.get("pdf_part") or ""
+    pdf_model_val = st.session_state.get("pdf_model") or ""
+    disp.insert(disp.columns.get_loc("VENDOR CODE") + 1, "📄 PDF Vendor", [pdf_vendor_val] * len(work))
+    disp.insert(disp.columns.get_loc("Part number") + 1, "📄 PDF Part No", [pdf_part_val] * len(work))
+    disp.insert(disp.columns.get_loc("Model No.") + 1, "📄 PDF Model", [pdf_model_val] * len(work))
+    
     disp.insert(disp.columns.get_loc("Inspection Item") + 1, "📄 PDF Item", pdf_item)
     disp.insert(disp.columns.get_loc("Parameter") + 1, "📄 PDF Spec", pdf_spec)
     disp.insert(disp.columns.get_loc("📄 PDF Spec") + 1, "Δ", flags)
@@ -1642,10 +2101,13 @@ with tab_review:
     view = disp[mask]
     st.caption(f"Showing **{len(view)}** of {len(work)} rows")
 
-    readonly = ["📄 PDF Item", "📄 PDF Spec", "Δ", "📐", "📄 PDF Method", "📄 PDF Sampling"]
+    readonly = ["📄 PDF Vendor", "📄 PDF Part No", "📄 PDF Model", "📄 PDF Item", "📄 PDF Spec", "Δ", "📐", "📄 PDF Method", "📄 PDF Sampling"]
     edited = st.data_editor(
         view, use_container_width=True, height=470, num_rows="fixed", disabled=readonly,
         column_config={
+            "📄 PDF Vendor": st.column_config.TextColumn(help="Vendor code as read from the PDF"),
+            "📄 PDF Part No": st.column_config.TextColumn(help="Part number as read from the PDF"),
+            "📄 PDF Model": st.column_config.TextColumn(help="Model number as read from the PDF"),
             "Δ": st.column_config.TextColumn(width="small", help="✓ confirmed · 🔧 fix · ⚠ review"),
             "📐": st.column_config.TextColumn(width="small", help="≠ = stored limits differ from the Parameter"),
             "📄 PDF Item": st.column_config.TextColumn(help="Inspection Item as read from the PDF"),
@@ -1740,16 +2202,10 @@ with tab_review:
 
     # Renumber is ALWAYS available (independent of whether any fixes are suggested).
     if st.button("⭮ Renumber Operation №", use_container_width=True,
-                 help="Assign sequential Operation numbers (1,2,3…) to every non-empty row."):
-        counter = 1
-        for i in range(len(work)):
-            item = str(work.iloc[i]["Inspection Item"]).strip().lower()
-            par = str(work.iloc[i]["Parameter"]).strip().lower()
-            if item not in ("", "nan", "none") or par not in ("", "nan", "none"):
-                work.at[work.index[i], "Operation number"] = counter
-                counter += 1
-        st.session_state["work"] = work
-        st.session_state["_flash"] = f"Renumbered {counter - 1} operations."
+                 help="Re-assign sequential Operation numbers (1,2,3…) to every non-empty row."):
+        st.session_state["work"] = renumber_operations(work)
+        n_ops = sum(_row_has_inspection_content(work.iloc[i]) for i in range(len(work)))
+        st.session_state["_flash"] = f"Renumbered {n_ops} operations (1–{n_ops})."
         st.rerun()
     if st.session_state.get("_flash"):
         st.success(st.session_state.pop("_flash"))
