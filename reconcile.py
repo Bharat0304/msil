@@ -43,6 +43,53 @@ SCHEMA = [
     "Info Field 1", "Info Field 2", "Info Field 3", "Issue date", "Long Text",
 ]
 NUMERIC_COLS = {"Operation number", "Lower Limit", "Target Value", "Upper Limit", "Decimal Places"}
+_PDF_READONLY_COLS = (
+    "📄 PDF Vendor", "📄 PDF Part No", "📄 PDF Model",
+    "📄 PDF Item", "📄 PDF Spec", "📄 PDF Method", "📄 PDF Sampling",
+    "Δ", "📐",
+)
+
+
+def _build_comparison_grid(work, pdf_vendor, pdf_part, pdf_model,
+                           pdf_item, pdf_spec, pdf_method, pdf_sampling,
+                           *, flags=None, lim_flags=None) -> pd.DataFrame:
+    """Excel rows with read-only PDF reference columns inserted beside key fields."""
+    disp = work.copy()
+    disp.insert(disp.columns.get_loc("VENDOR CODE") + 1, "📄 PDF Vendor", [pdf_vendor] * len(work))
+    disp.insert(disp.columns.get_loc("Part number") + 1, "📄 PDF Part No", [pdf_part] * len(work))
+    disp.insert(disp.columns.get_loc("Model No.") + 1, "📄 PDF Model", [pdf_model] * len(work))
+    disp.insert(disp.columns.get_loc("Inspection Item") + 1, "📄 PDF Item", pdf_item)
+    disp.insert(disp.columns.get_loc("Parameter") + 1, "📄 PDF Spec", pdf_spec)
+    if flags is not None:
+        disp.insert(disp.columns.get_loc("📄 PDF Spec") + 1, "Δ", flags)
+    if lim_flags is not None:
+        disp.insert(disp.columns.get_loc("Upper Limit") + 1, "📐", lim_flags)
+    disp.insert(disp.columns.get_loc("Inspection Method") + 1, "📄 PDF Method", pdf_method)
+    disp.insert(disp.columns.get_loc("📄 PDF Method") + 1, "📄 PDF Sampling", pdf_sampling)
+    return disp
+
+
+def _comparison_column_config() -> dict:
+    return {
+        "📄 PDF Vendor": st.column_config.TextColumn(help="Vendor code as read from the PDF"),
+        "📄 PDF Part No": st.column_config.TextColumn(help="Part number as read from the PDF"),
+        "📄 PDF Model": st.column_config.TextColumn(help="Model number as read from the PDF"),
+        "📄 PDF Item": st.column_config.TextColumn(help="Inspection Item as read from the PDF"),
+        "📄 PDF Spec": st.column_config.TextColumn(help="Specification as read from the PDF"),
+        "📄 PDF Method": st.column_config.TextColumn(help="Method as read from the PDF"),
+        "📄 PDF Sampling": st.column_config.TextColumn(help="Sampling plan from the PDF"),
+        "Δ": st.column_config.TextColumn(width="small", help="✓ confirmed · 🔧 fix · ⚠ review"),
+        "📐": st.column_config.TextColumn(width="small", help="≠ = stored limits differ from the Parameter"),
+    }
+
+
+def _apply_excel_edits(work: pd.DataFrame, edited: pd.DataFrame) -> pd.DataFrame:
+    """Write data_editor changes back into the working Excel dataframe."""
+    if len(edited):
+        work.loc[edited.index, SCHEMA] = edited[SCHEMA].to_numpy()
+        work = work.astype(object)
+        st.session_state["work"] = work
+    return work
 
 # ════════════════════════════════════════════════════════════════════════════
 # 1. METADATA EXTRACTION (Vendor / Part / Model from PDF header)
@@ -2017,8 +2064,8 @@ if _covpct < 70:
              f"do not deliver as-is. Check the 📄 PDF tab against the grid, and share this "
              f"sample so its layout can be added to the test suite.")
 
-tab_review, tab_dims, tab_pdf, tab_export = st.tabs(
-    ["🔍  Review & Fix", "📐  Dimensions & Limits", "📄  PDF (source of truth)", "📤  Export"])
+tab_review, tab_edit, tab_dims, tab_pdf, tab_export = st.tabs(
+    ["🔍  Review & Fix", "✏️  Edit Excel", "📐  Dimensions & Limits", "📄  PDF (source of truth)", "📤  Export"])
 
 # ══ TAB: PDF viewer ══════════════════════════════════════════════════════════
 with tab_pdf:
@@ -2083,42 +2130,22 @@ with tab_review:
         mask &= hit.to_numpy()
 
     lim_mark = ["≠" if s == "mismatch" else "" for s in lim_flags]
-    disp = work.copy()
-    
     pdf_vendor_val = st.session_state.get("pdf_vendor") or ""
     pdf_part_val = st.session_state.get("pdf_part") or ""
     pdf_model_val = st.session_state.get("pdf_model") or ""
-    disp.insert(disp.columns.get_loc("VENDOR CODE") + 1, "📄 PDF Vendor", [pdf_vendor_val] * len(work))
-    disp.insert(disp.columns.get_loc("Part number") + 1, "📄 PDF Part No", [pdf_part_val] * len(work))
-    disp.insert(disp.columns.get_loc("Model No.") + 1, "📄 PDF Model", [pdf_model_val] * len(work))
-    
-    disp.insert(disp.columns.get_loc("Inspection Item") + 1, "📄 PDF Item", pdf_item)
-    disp.insert(disp.columns.get_loc("Parameter") + 1, "📄 PDF Spec", pdf_spec)
-    disp.insert(disp.columns.get_loc("📄 PDF Spec") + 1, "Δ", flags)
-    disp.insert(disp.columns.get_loc("Upper Limit") + 1, "📐", lim_mark)
-    disp.insert(disp.columns.get_loc("Inspection Method") + 1, "📄 PDF Method", pdf_method)
-    disp.insert(disp.columns.get_loc("📄 PDF Method") + 1, "📄 PDF Sampling", pdf_sampling)
+    disp = _build_comparison_grid(
+        work, pdf_vendor_val, pdf_part_val, pdf_model_val,
+        pdf_item, pdf_spec, pdf_method, pdf_sampling,
+        flags=flags, lim_flags=lim_mark)
     view = disp[mask]
     st.caption(f"Showing **{len(view)}** of {len(work)} rows")
 
-    readonly = ["📄 PDF Vendor", "📄 PDF Part No", "📄 PDF Model", "📄 PDF Item", "📄 PDF Spec", "Δ", "📐", "📄 PDF Method", "📄 PDF Sampling"]
     edited = st.data_editor(
-        view, use_container_width=True, height=470, num_rows="fixed", disabled=readonly,
-        column_config={
-            "📄 PDF Vendor": st.column_config.TextColumn(help="Vendor code as read from the PDF"),
-            "📄 PDF Part No": st.column_config.TextColumn(help="Part number as read from the PDF"),
-            "📄 PDF Model": st.column_config.TextColumn(help="Model number as read from the PDF"),
-            "Δ": st.column_config.TextColumn(width="small", help="✓ confirmed · 🔧 fix · ⚠ review"),
-            "📐": st.column_config.TextColumn(width="small", help="≠ = stored limits differ from the Parameter"),
-            "📄 PDF Item": st.column_config.TextColumn(help="Inspection Item as read from the PDF"),
-            "📄 PDF Spec": st.column_config.TextColumn(help="Specification as read from the PDF"),
-            "📄 PDF Method": st.column_config.TextColumn(help="Method as read from the PDF"),
-            "📄 PDF Sampling": st.column_config.TextColumn(help="Sampling plan from the PDF"),
-        },
+        view, use_container_width=True, height=470, num_rows="fixed",
+        disabled=list(_PDF_READONLY_COLS), column_config=_comparison_column_config(),
+        key="review_grid",
     )
-    if len(edited):
-        work.loc[edited.index, SCHEMA] = edited[SCHEMA].to_numpy()
-        st.session_state["work"] = work
+    work = _apply_excel_edits(work, edited)
 
     # ── selectable suggested fixes ──────────────────────────────────────────
     def _cell(v):                          # "" for blank/nan, drop trailing .0
@@ -2209,6 +2236,102 @@ with tab_review:
         st.rerun()
     if st.session_state.get("_flash"):
         st.success(st.session_state.pop("_flash"))
+
+# ══ TAB: Edit Excel (compare to PDF) ═════════════════════════════════════════
+with tab_edit:
+    st.markdown("##### ✏️ Edit simplified Excel (PDF is read-only reference)")
+    st.caption(
+        "Edit **Excel columns only** — compare each row to the matching **📄 PDF** column. "
+        "Changes are saved automatically and included in the **Export** download.")
+
+    e1, e2, e3 = st.columns([2, 2, 3])
+    edit_filter = e1.radio(
+        "Show", ["All rows", "Rows with PDF match", "Rows missing PDF match"],
+        horizontal=True, label_visibility="collapsed", key="edit_filter")
+    edit_cats = e2.multiselect(
+        "MIC filter", sorted({str(x) for x in work["MIC Name"].dropna().unique()}),
+        default=[], placeholder="All MIC categories", label_visibility="collapsed", key="edit_mic")
+    edit_search = e3.text_input(
+        "edit_search", placeholder="🔎 Search item or parameter…",
+        label_visibility="collapsed", key="edit_search")
+
+    edit_mask = _np.ones(len(work), dtype=bool)
+    if edit_filter == "Rows with PDF match":
+        edit_mask &= _np.array([bool(str(s).strip()) for s in pdf_spec])
+    elif edit_filter == "Rows missing PDF match":
+        edit_mask &= _np.array([not str(s).strip() for s in pdf_spec])
+    if edit_cats:
+        edit_mask &= work["MIC Name"].astype(str).isin(edit_cats).to_numpy()
+    if edit_search.strip():
+        s = edit_search.strip().lower()
+        edit_mask &= (
+            work["Inspection Item"].astype(str).str.lower().str.contains(s, regex=False)
+            | work["Parameter"].astype(str).str.lower().str.contains(s, regex=False)
+        ).to_numpy()
+
+    pdf_vendor_val = st.session_state.get("pdf_vendor") or ""
+    pdf_part_val = st.session_state.get("pdf_part") or ""
+    pdf_model_val = st.session_state.get("pdf_model") or ""
+    edit_disp = _build_comparison_grid(
+        work, pdf_vendor_val, pdf_part_val, pdf_model_val,
+        pdf_item, pdf_spec, pdf_method, pdf_sampling)
+    edit_view = edit_disp[edit_mask]
+    st.caption(f"Editing **{len(edit_view)}** of {len(work)} rows · PDF columns are locked")
+
+    _edit_order = [
+        "Operation number", "MIC Name",
+        "Inspection Item", "📄 PDF Item",
+        "Parameter", "📄 PDF Spec",
+        "Lower Limit", "Target Value", "Upper Limit", "Decimal Places", "UOM",
+        "Inspection Method", "📄 PDF Method", "Inspection Tool", "📄 PDF Sampling",
+        "VENDOR CODE", "📄 PDF Vendor", "Part number", "📄 PDF Part No",
+        "Model No.", "📄 PDF Model",
+        "Info Field 1", "Info Field 2", "Info Field 3", "Issue date", "Long Text",
+    ]
+    edit_cols = [c for c in _edit_order if c in edit_view.columns]
+    edited_excel = st.data_editor(
+        edit_view[edit_cols], use_container_width=True, height=520, num_rows="fixed",
+        disabled=list(_PDF_READONLY_COLS), column_config=_comparison_column_config(),
+        key="edit_excel_grid",
+    )
+    work = _apply_excel_edits(work, edited_excel)
+
+    c_copy1, c_copy2, c_copy3 = st.columns(3)
+    if c_copy1.button("📋 Copy PDF Item → Excel", use_container_width=True,
+                      help="For visible rows that have a PDF item, copy it into Inspection Item."):
+        n = 0
+        for idx in edited_excel.index:
+            src = str(pdf_item[work.index.get_loc(idx)]).strip()
+            if src:
+                work.at[idx, "Inspection Item"] = src
+                n += 1
+        st.session_state["work"] = work
+        st.session_state["_flash_edit"] = f"Copied PDF Item into {n} row(s)."
+        st.rerun()
+    if c_copy2.button("📋 Copy PDF Spec → Parameter", use_container_width=True,
+                      help="For visible rows that have a PDF spec, copy it into Parameter."):
+        n = 0
+        for idx in edited_excel.index:
+            src = str(pdf_spec[work.index.get_loc(idx)]).strip()
+            if src:
+                work.at[idx, "Parameter"] = src
+                n += 1
+        st.session_state["work"] = work
+        st.session_state["_flash_edit"] = f"Copied PDF Spec into {n} row(s)."
+        st.rerun()
+    if c_copy3.button("📋 Copy PDF Method → Excel", use_container_width=True,
+                      help="For visible rows that have a PDF method, copy it into Inspection Method."):
+        n = 0
+        for idx in edited_excel.index:
+            src = str(pdf_method[work.index.get_loc(idx)]).strip()
+            if src:
+                work.at[idx, "Inspection Method"] = src
+                n += 1
+        st.session_state["work"] = work
+        st.session_state["_flash_edit"] = f"Copied PDF Method into {n} row(s)."
+        st.rerun()
+    if st.session_state.get("_flash_edit"):
+        st.success(st.session_state.pop("_flash_edit"))
 
 # ══ TAB: Dimensions & Limits ═════════════════════════════════════════════════
 with tab_dims:
