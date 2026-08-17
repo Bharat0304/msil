@@ -46,26 +46,42 @@ NUMERIC_COLS = {"Operation number", "Lower Limit", "Target Value", "Upper Limit"
 _PDF_READONLY_COLS = (
     "📄 PDF Vendor", "📄 PDF Part No", "📄 PDF Model",
     "📄 PDF Item", "📄 PDF Spec", "📄 PDF Method", "📄 PDF Sampling",
-    "Δ", "📐",
+    "Δ", "📐", "🔍 Meta",
 )
 
 
 def _build_comparison_grid(work, pdf_vendor, pdf_part, pdf_model,
                            pdf_item, pdf_spec, pdf_method, pdf_sampling,
-                           *, flags=None, lim_flags=None) -> pd.DataFrame:
+                           *, flags=None, lim_flags=None, meta_flags=None) -> pd.DataFrame:
     """Excel rows with read-only PDF reference columns inserted beside key fields."""
     disp = work.copy()
+    
+    # Insert columns one at a time, recalculating position after each insertion
+    # This ensures correct placement regardless of insertion order
+    
+    # Insert metadata PDF columns
     disp.insert(disp.columns.get_loc("VENDOR CODE") + 1, "📄 PDF Vendor", [pdf_vendor] * len(work))
     disp.insert(disp.columns.get_loc("Part number") + 1, "📄 PDF Part No", [pdf_part] * len(work))
     disp.insert(disp.columns.get_loc("Model No.") + 1, "📄 PDF Model", [pdf_model] * len(work))
+    
+    # Insert inspection data PDF columns
     disp.insert(disp.columns.get_loc("Inspection Item") + 1, "📄 PDF Item", pdf_item)
     disp.insert(disp.columns.get_loc("Parameter") + 1, "📄 PDF Spec", pdf_spec)
+    
+    # Insert flag columns
     if flags is not None:
         disp.insert(disp.columns.get_loc("📄 PDF Spec") + 1, "Δ", flags)
     if lim_flags is not None:
         disp.insert(disp.columns.get_loc("Upper Limit") + 1, "📐", lim_flags)
+    
+    # Insert method PDF columns
     disp.insert(disp.columns.get_loc("Inspection Method") + 1, "📄 PDF Method", pdf_method)
     disp.insert(disp.columns.get_loc("📄 PDF Method") + 1, "📄 PDF Sampling", pdf_sampling)
+    
+    # Insert metadata flags
+    if meta_flags is not None:
+        disp.insert(disp.columns.get_loc("📄 PDF Model") + 1, "🔍 Meta", meta_flags)
+    
     return disp
 
 
@@ -80,6 +96,7 @@ def _comparison_column_config() -> dict:
         "📄 PDF Sampling": st.column_config.TextColumn(help="Sampling plan from the PDF"),
         "Δ": st.column_config.TextColumn(width="small", help="✓ confirmed · 🔧 fix · ⚠ review"),
         "📐": st.column_config.TextColumn(width="small", help="≠ = stored limits differ from the Parameter"),
+        "🔍 Meta": st.column_config.TextColumn(width="small", help="⚠ = Excel metadata differs from PDF"),
     }
 
 
@@ -90,6 +107,41 @@ def _apply_excel_edits(work: pd.DataFrame, edited: pd.DataFrame) -> pd.DataFrame
         work = work.astype(object)
         st.session_state["work"] = work
     return work
+
+
+def _compute_metadata_flags(work: pd.DataFrame, pdf_vendor: str, pdf_part: str, pdf_model: str) -> list:
+    """Compare Excel metadata (vendor/part/model) against PDF values and flag differences."""
+    flags = []
+    for i in range(len(work)):
+        row = work.iloc[i]
+        issues = []
+        
+        # Compare vendor code
+        excel_vendor = str(row["VENDOR CODE"]).strip() if pd.notna(row["VENDOR CODE"]) else ""
+        if pdf_vendor and excel_vendor != pdf_vendor:
+            if not excel_vendor:
+                issues.append("vendor missing")
+            else:
+                issues.append("vendor differs")
+        
+        # Compare part number
+        excel_part = str(row["Part number"]).strip() if pd.notna(row["Part number"]) else ""
+        if pdf_part and excel_part != pdf_part:
+            if not excel_part:
+                issues.append("part missing")
+            else:
+                issues.append("part differs")
+        
+        # Compare model
+        excel_model = str(row["Model No."]).strip() if pd.notna(row["Model No."]) else ""
+        if pdf_model and excel_model != pdf_model:
+            if not excel_model:
+                issues.append("model missing")
+            else:
+                issues.append("model differs")
+        
+        flags.append("⚠" if issues else "")
+    return flags
 
 # ════════════════════════════════════════════════════════════════════════════
 # 1. METADATA EXTRACTION (Vendor / Part / Model from PDF header)
@@ -1471,7 +1523,7 @@ def _embed_model():
     return SentenceTransformer(local if os.path.isdir(local) else "all-MiniLM-L6-v2")
 
 
-def align_embed(xl_items, pd_items, threshold: float = 0.50) -> list[int | None]:
+def align_embed(xl_items, pd_items, threshold: float = 0.35) -> list[int | None]:
     """Semantic monotonic alignment (Needleman–Wunsch over embedding cosine sim).
 
     Robust to OCR noise ('MFASAREMEN' ~ 'Measurement'), which cuts false review
@@ -1554,7 +1606,7 @@ def align_embed(xl_items, pd_items, threshold: float = 0.50) -> list[int | None]
             return True
         try:
             import numpy as _np
-            return float(_np.dot(xe[p], xe[q])) >= 0.85
+            return float(_np.dot(xe[p], xe[q])) >= 0.75  # Lowered from 0.85 for better matching
         except Exception:
             return False
 
@@ -2110,17 +2162,23 @@ with tab_review:
     search = f3.text_input("search", placeholder="🔎 Search item or parameter…",
                            label_visibility="collapsed")
 
+    # compute metadata flags before building mask
+    pdf_vendor_val = st.session_state.get("pdf_vendor") or ""
+    pdf_part_val = st.session_state.get("pdf_part") or ""
+    pdf_model_val = st.session_state.get("pdf_model") or ""
+    meta_flags = _compute_metadata_flags(work, pdf_vendor_val, pdf_part_val, pdf_model_val)
+
     # build row mask
     import numpy as _np
     mask = _np.ones(len(work), dtype=bool)
     if flag_view == "Needs attention":
-        mask &= _np.array([f in ("✓", "🔧", "⚠") for f in flags])
+        mask &= _np.array([(f in ("✓", "🔧", "⚠")) or (mf == "⚠") for f, mf in zip(flags, meta_flags)])
     elif flag_view == "Confirmed ✓":
         mask &= _np.array([f == "✓" for f in flags])
     elif flag_view == "Review ⚠":
-        mask &= _np.array([f == "⚠" for f in flags])
+        mask &= _np.array([(f == "⚠") or (mf == "⚠") for f, mf in zip(flags, meta_flags)])
     elif flag_view == "Clean":
-        mask &= _np.array([f == "" for f in flags])
+        mask &= _np.array([(f == "") and (mf == "") for f, mf in zip(flags, meta_flags)])
     if pick_cats:
         mask &= work["MIC Name"].astype(str).isin(pick_cats).to_numpy()
     if search.strip():
@@ -2130,13 +2188,10 @@ with tab_review:
         mask &= hit.to_numpy()
 
     lim_mark = ["≠" if s == "mismatch" else "" for s in lim_flags]
-    pdf_vendor_val = st.session_state.get("pdf_vendor") or ""
-    pdf_part_val = st.session_state.get("pdf_part") or ""
-    pdf_model_val = st.session_state.get("pdf_model") or ""
     disp = _build_comparison_grid(
         work, pdf_vendor_val, pdf_part_val, pdf_model_val,
         pdf_item, pdf_spec, pdf_method, pdf_sampling,
-        flags=flags, lim_flags=lim_mark)
+        flags=flags, lim_flags=lim_mark, meta_flags=meta_flags)
     view = disp[mask]
     st.caption(f"Showing **{len(view)}** of {len(work)} rows")
 
@@ -2272,9 +2327,10 @@ with tab_edit:
     pdf_vendor_val = st.session_state.get("pdf_vendor") or ""
     pdf_part_val = st.session_state.get("pdf_part") or ""
     pdf_model_val = st.session_state.get("pdf_model") or ""
+    meta_flags = _compute_metadata_flags(work, pdf_vendor_val, pdf_part_val, pdf_model_val)
     edit_disp = _build_comparison_grid(
         work, pdf_vendor_val, pdf_part_val, pdf_model_val,
-        pdf_item, pdf_spec, pdf_method, pdf_sampling)
+        pdf_item, pdf_spec, pdf_method, pdf_sampling, meta_flags=meta_flags)
     edit_view = edit_disp[edit_mask]
     st.caption(f"Editing **{len(edit_view)}** of {len(work)} rows · PDF columns are locked")
 
@@ -2285,7 +2341,7 @@ with tab_edit:
         "Lower Limit", "Target Value", "Upper Limit", "Decimal Places", "UOM",
         "Inspection Method", "📄 PDF Method", "Inspection Tool", "📄 PDF Sampling",
         "VENDOR CODE", "📄 PDF Vendor", "Part number", "📄 PDF Part No",
-        "Model No.", "📄 PDF Model",
+        "Model No.", "📄 PDF Model", "🔍 Meta",
         "Info Field 1", "Info Field 2", "Info Field 3", "Issue date", "Long Text",
     ]
     edit_cols = [c for c in _edit_order if c in edit_view.columns]
@@ -2296,8 +2352,41 @@ with tab_edit:
     )
     work = _apply_excel_edits(work, edited_excel)
 
-    c_copy1, c_copy2, c_copy3 = st.columns(3)
-    if c_copy1.button("📋 Copy PDF Item → Excel", use_container_width=True,
+    c_copy1, c_copy2, c_copy3, c_copy4, c_copy5, c_copy6 = st.columns(6)
+    if c_copy1.button("📋 PDF Vendor → VENDOR CODE", use_container_width=True,
+                      help="Copy PDF vendor code into VENDOR CODE column."):
+        n = 0
+        for idx in edited_excel.index:
+            src = pdf_vendor_val.strip()
+            if src:
+                work.at[idx, "VENDOR CODE"] = src
+                n += 1
+        st.session_state["work"] = work
+        st.session_state["_flash_edit"] = f"Copied PDF Vendor into {n} row(s)."
+        st.rerun()
+    if c_copy2.button("📋 PDF Part No → Part number", use_container_width=True,
+                      help="Copy PDF part number into Part number column."):
+        n = 0
+        for idx in edited_excel.index:
+            src = pdf_part_val.strip()
+            if src:
+                work.at[idx, "Part number"] = src
+                n += 1
+        st.session_state["work"] = work
+        st.session_state["_flash_edit"] = f"Copied PDF Part No into {n} row(s)."
+        st.rerun()
+    if c_copy3.button("📋 PDF Model → Model No.", use_container_width=True,
+                      help="Copy PDF model into Model No. column."):
+        n = 0
+        for idx in edited_excel.index:
+            src = pdf_model_val.strip()
+            if src:
+                work.at[idx, "Model No."] = src
+                n += 1
+        st.session_state["work"] = work
+        st.session_state["_flash_edit"] = f"Copied PDF Model into {n} row(s)."
+        st.rerun()
+    if c_copy4.button("📋 PDF Item → Excel", use_container_width=True,
                       help="For visible rows that have a PDF item, copy it into Inspection Item."):
         n = 0
         for idx in edited_excel.index:
@@ -2308,7 +2397,7 @@ with tab_edit:
         st.session_state["work"] = work
         st.session_state["_flash_edit"] = f"Copied PDF Item into {n} row(s)."
         st.rerun()
-    if c_copy2.button("📋 Copy PDF Spec → Parameter", use_container_width=True,
+    if c_copy5.button("📋 PDF Spec → Parameter", use_container_width=True,
                       help="For visible rows that have a PDF spec, copy it into Parameter."):
         n = 0
         for idx in edited_excel.index:
@@ -2319,7 +2408,7 @@ with tab_edit:
         st.session_state["work"] = work
         st.session_state["_flash_edit"] = f"Copied PDF Spec into {n} row(s)."
         st.rerun()
-    if c_copy3.button("📋 Copy PDF Method → Excel", use_container_width=True,
+    if c_copy6.button("📋 PDF Method → Excel", use_container_width=True,
                       help="For visible rows that have a PDF method, copy it into Inspection Method."):
         n = 0
         for idx in edited_excel.index:
